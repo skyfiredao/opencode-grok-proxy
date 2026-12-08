@@ -390,29 +390,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cursor-proxy"
-version = "0.2.0"
-dependencies = [
- "agent-client-protocol",
- "axum",
- "clap",
- "futures",
- "nix",
- "percent-encoding",
- "rmcp",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -691,6 +668,29 @@ dependencies = [
  "libc",
  "r-efi",
  "rand_core",
+]
+
+[[package]]
+name = "grok-proxy"
+version = "0.3.0"
+dependencies = [
+ "agent-client-protocol",
+ "axum",
+ "clap",
+ "futures",
+ "nix",
+ "percent-encoding",
+ "rmcp",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

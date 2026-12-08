@@ -1,13 +1,14 @@
 use std::{fmt, io::IsTerminal, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use cursor_proxy::{agent::AgentConfig, config, models::ModelCache, server};
+use grok_proxy::{agent::AgentConfig, config, models::ModelCache, server};
 use tracing_subscriber::{
     EnvFilter,
     fmt::{
         FmtContext, FormatEvent, FormatFields, FormattedFields,
         format::Writer,
         time::{FormatTime, SystemTime},
+        writer::{BoxMakeWriter, MakeWriterExt},
     },
     registry::LookupSpan,
 };
@@ -45,7 +46,7 @@ where
 }
 
 #[derive(Parser)]
-#[command(name = "cursor-proxy", version = env!("CURSOR_PROXY_BUILD_VERSION"), about = "Connect OpenCode to Cursor")]
+#[command(name = "grok-proxy", version = env!("GROK_PROXY_BUILD_VERSION"), about = "Connect OpenCode to native agent-host")]
 struct Cli {
     #[arg(long, default_value = "127.0.0.1", help = "Listen address")]
     host: IpAddr,
@@ -55,32 +56,23 @@ struct Cli {
     password: Option<String>,
     #[arg(long, help = "Project directory")]
     workspace: Option<PathBuf>,
-    #[arg(long, default_value = "cursor-agent", help = "Cursor CLI path")]
-    cursor_agent: PathBuf,
+    #[arg(long, default_value = "grok", help = "Native agent-host CLI path")]
+    grok_agent: PathBuf,
     #[arg(long, default_value_t = 300, help = "Reply timeout in seconds")]
     timeout_secs: u64,
+    #[arg(long, value_name = "PATH", help = "Log file path")]
+    log: Option<PathBuf>,
     #[arg(long, help = "Load project instructions")]
     load_skills: bool,
     #[arg(
         long,
-        help = "Approve Cursor native tools in Build; bypass OpenCode permissions"
+        help = "Approve agent-host native tools in Build; bypass OpenCode permissions"
     )]
-    allow_cursor_tools: bool,
+    allow_grok_tools: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,rmcp=warn")),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .event_format(FlatLog)
-        .init();
-
-    tracing::debug!(version = env!("CURSOR_PROXY_BUILD_VERSION"), build = env!("CURSOR_PROXY_BUILD_COMMIT"), os = std::env::consts::OS, arch = std::env::consts::ARCH, pid = std::process::id(), exe = ?std::env::current_exe(), cwd = ?std::env::current_dir(), stdin_tty = std::io::stdin().is_terminal(), stdout_tty = std::io::stdout().is_terminal(), stderr_tty = std::io::stderr().is_terminal(), "proxy diagnostic");
-
     let mut command = Cli::command();
     command.build();
     let help = command
@@ -99,7 +91,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Vec<_>>()
         .join("\n");
     let command = command.override_help(format!("{help}\n"));
-    serve(Cli::from_arg_matches(&command.get_matches())?).await
+    let args = Cli::from_arg_matches(&command.get_matches())?;
+    let writer = if let Some(path) = &args.log {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        BoxMakeWriter::new(std::io::stderr.and(std::sync::Mutex::new(options.open(path)?)))
+    } else {
+        BoxMakeWriter::new(std::io::stderr)
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,rmcp=warn")),
+        )
+        .with_writer(writer)
+        .with_ansi(false)
+        .event_format(FlatLog)
+        .init();
+
+    tracing::debug!(version = env!("GROK_PROXY_BUILD_VERSION"), build = env!("GROK_PROXY_BUILD_COMMIT"), os = std::env::consts::OS, arch = std::env::consts::ARCH, pid = std::process::id(), exe = ?std::env::current_exe(), cwd = ?std::env::current_dir(), stdin_tty = std::io::stdin().is_terminal(), stdout_tty = std::io::stdout().is_terminal(), stderr_tty = std::io::stderr().is_terminal(), "proxy diagnostic");
+
+    serve(args).await
 }
 
 async fn serve(args: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -127,6 +143,8 @@ async fn serve(args: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if !tokio::fs::metadata(&workspace).await?.is_dir() {
         return Err("--workspace must be a directory".into());
     }
+    let binary = resolve_binary(args.grok_agent.clone())?;
+    grok_proxy::agent::verify(&binary).await?;
     let listener = tokio::net::TcpListener::bind((args.host, args.port)).await?;
     let address = listener.local_addr()?;
     let host = match address.ip() {
@@ -142,36 +160,32 @@ async fn serve(args: Cli) -> Result<(), Box<dyn std::error::Error>> {
         "http://{}/v1",
         std::net::SocketAddr::new(host, address.port())
     );
-    if args.allow_cursor_tools {
+    if args.allow_grok_tools {
         tracing::warn!("native tools bypass OpenCode permissions in Build");
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let version = cursor_proxy::opencode::detect(std::path::Path::new("opencode")).await?;
+    let version = grok_proxy::opencode::detect(std::path::Path::new("opencode")).await?;
     tracing::info!(
         addr = %address,
         workspace = %workspace.display(),
-        agent = %args.cursor_agent.display(),
+        agent = %args.grok_agent.display(),
         auth = args.password.is_some(),
         config = %config.display(),
         opencode = ?version,
         "listen"
     );
-    let trusted_workspace = Some(workspace.clone());
     let state = Arc::new(server::AppState {
+        models: ModelCache::new(version, workspace.clone()),
         workspace,
         agent: AgentConfig {
-            binary: resolve_binary(args.cursor_agent)?,
+            binary,
             timeout: Duration::from_secs(args.timeout_secs),
-            trusted_workspace,
             load_skills: args.load_skills,
-            allow_cursor_tools: args.allow_cursor_tools,
+            allow_grok_tools: args.allow_grok_tools,
         },
         token: args.password,
-        models: ModelCache::new(version),
-        sessions: Arc::new(
-            cursor_proxy::session::SessionStore::open(config.clone(), version).await?,
-        ),
+        sessions: Arc::new(grok_proxy::session::SessionStore::open(config.clone(), version).await?),
         shutdown: shutdown_rx.clone(),
     });
     let model_state = state.clone();

@@ -309,9 +309,7 @@ impl Bridge {
             StreamableHttpServerConfig::default()
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
-                .with_cancellation_token(stop.clone())
-                .with_max_request_body_bytes(8 * 1024 * 1024)
-                .enforce_origin_validation(),
+                .with_cancellation_token(stop.clone()),
         );
         let router =
             Router::new()

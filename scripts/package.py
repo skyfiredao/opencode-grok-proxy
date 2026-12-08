@@ -8,10 +8,10 @@ import zipfile
 
 
 TARGETS = {
-    "x86_64-pc-windows-msvc": ("windows-amd64", "cursor-proxy.exe", ".zip"),
-    "aarch64-apple-darwin": ("macos-arm64", "cursor-proxy", ".tar.gz"),
-    "aarch64-unknown-linux-musl": ("linux-arm64-musl", "cursor-proxy", ".tar.gz"),
-    "x86_64-unknown-linux-musl": ("linux-amd64-musl", "cursor-proxy", ".tar.gz"),
+    "x86_64-pc-windows-msvc": ("windows-amd64", "grok-proxy.exe", ".zip"),
+    "aarch64-apple-darwin": ("macos-arm64", "grok-proxy", ".tar.gz"),
+    "aarch64-unknown-linux-musl": ("linux-arm64-musl", "grok-proxy", ".tar.gz"),
+    "x86_64-unknown-linux-musl": ("linux-amd64-musl", "grok-proxy", ".tar.gz"),
 }
 
 
@@ -77,7 +77,7 @@ def main():
         "binary_bytes": binary.stat().st_size,
     }
     if args.archive:
-        archive_path = args.output / f"cursor-proxy-{platform}{suffix}"
+        archive_path = args.output / f"grok-proxy-{platform}{suffix}"
         if suffix == ".zip":
             with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
                 archive.write(binary, arcname=executable)
@@ -91,7 +91,7 @@ def main():
     else:
         output = args.output / executable
         shutil.copy2(binary, output)
-        if executable != "cursor-proxy.exe":
+        if executable != "grok-proxy.exe":
             output.chmod(0o755)
         result["binary"] = output.name
     print(json.dumps(result, indent=2))

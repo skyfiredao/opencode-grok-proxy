@@ -16,8 +16,6 @@ pub struct ChatRequest {
     #[serde(skip)]
     pub session_id: Option<String>,
     pub model: Option<String>,
-    #[serde(rename = "cursorModel")]
-    pub cursor_model: Option<String>,
     pub messages: Vec<Message>,
     #[serde(default)]
     pub tools: Vec<Value>,
@@ -59,19 +57,7 @@ impl Message {
 
 impl ChatRequest {
     pub fn model(&self) -> String {
-        let name = self
-            .cursor_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or(self.model.as_deref())
-            .unwrap_or("auto")
-            .trim();
-        let name = name.strip_prefix("cursor-acp/").unwrap_or(name);
-        if name.is_empty() {
-            "auto".to_owned()
-        } else {
-            name.to_owned()
-        }
+        self.model.as_deref().unwrap_or("").trim().to_owned()
     }
 
     pub fn catalog(&self) -> Result<ToolCatalog, ApiError> {
@@ -96,6 +82,9 @@ impl ChatRequest {
     }
 
     pub fn validate(&self) -> Result<(), ApiError> {
+        if self.model().is_empty() {
+            return Err(ApiError::bad_request("model must not be empty"));
+        }
         if self.messages.is_empty() {
             return Err(ApiError::bad_request("messages must not be empty"));
         }
@@ -147,14 +136,14 @@ impl ChatRequest {
         };
         if choice.as_str() == Some("required") && calls.is_empty() {
             return Err(ApiError::upstream(
-                "cursor-agent did not honor tool_choice=required",
+                "agent-host did not honor tool_choice=required",
             ));
         }
         if let Some(name) = choice.pointer("/function/name").and_then(Value::as_str)
             && (calls.is_empty() || calls.iter().any(|c| c.function.name != name))
         {
             return Err(ApiError::upstream(format!(
-                "cursor-agent did not honor tool_choice for {name}"
+                "agent-host did not honor tool_choice for {name}"
             )));
         }
         Ok(())

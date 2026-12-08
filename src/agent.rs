@@ -1,10 +1,10 @@
 use crate::{error::ApiError, stream::Usage, tools::ToolCall};
-#[cfg(windows)]
 use std::process::Stdio;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
 #[derive(Debug)]
@@ -20,9 +20,8 @@ pub enum Update {
 pub struct AgentConfig {
     pub binary: PathBuf,
     pub timeout: Duration,
-    pub trusted_workspace: Option<PathBuf>,
     pub load_skills: bool,
-    pub allow_cursor_tools: bool,
+    pub allow_grok_tools: bool,
 }
 
 pub(crate) fn output_preview(output: &[u8]) -> String {
@@ -83,14 +82,6 @@ fn windows_cli_path(binary: &Path, name: &str) -> Result<PathBuf, ApiError> {
                 }
             }
         }
-        if binary == Path::new("cursor-agent")
-            && let Some(local) = std::env::var_os("LOCALAPPDATA")
-        {
-            let directory = PathBuf::from(local).join("cursor-agent");
-            for extension in ["exe", "ps1", "cmd"] {
-                candidates.push(directory.join("cursor-agent").with_extension(extension));
-            }
-        }
     }
     tracing::debug!(cli = name, requested = ?binary, candidates = ?candidates.iter().take(32).collect::<Vec<_>>(), count = candidates.len(), "cli lookup");
     let selected = candidates
@@ -104,22 +95,80 @@ fn windows_cli_path(binary: &Path, name: &str) -> Result<PathBuf, ApiError> {
         .map_err(|error| ApiError::upstream(format!("Cannot resolve {name} CLI path: {error}")))
 }
 
-pub(crate) fn cursor_command(binary: &Path) -> Result<Command, ApiError> {
-    let mut command = cli_command(binary, "Cursor")?;
-    command.env_remove("FORCE_COLOR").env("NO_COLOR", "1");
+pub(crate) fn native_command(binary: &Path) -> Result<Command, ApiError> {
+    let mut command = cli_command(binary, "agent-host")?;
+    command
+        .env_remove("FORCE_COLOR")
+        .env("NO_COLOR", "1")
+        .env("GROK_DEBUG_LOG", "0")
+        .env("GROK_CRASH_HANDLER", "0");
+    for variable in [
+        "GROK_LOG_FILE",
+        "GROK_LOG_SAMPLING",
+        "GROK_HOOKS_LOG",
+        "GROK_INPUT_LOG",
+        "GROK_TRACK_HEADLESS",
+    ] {
+        command.env_remove(variable);
+    }
     tracing::debug!(
         force_color_removed = true,
         no_color = "1",
-        "cursor color policy"
+        "agent-host diagnostics policy"
     );
     Ok(command)
 }
 
-pub(crate) fn cli_command(binary: &Path, _name: &str) -> Result<Command, ApiError> {
-    tracing::debug!(cli = _name, requested = ?binary, "cli request");
+pub async fn verify(binary: &Path) -> Result<(), ApiError> {
+    let mut command = native_command(binary)?;
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut process = Process::spawn(&mut command)?;
+    let stdout = process
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| ApiError::upstream("Missing agent-host version output"))?;
+    let operation = async {
+        let mut bytes = Vec::new();
+        stdout
+            .take(8193)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| {
+                ApiError::upstream(format!("Cannot read agent-host version: {error}"))
+            })?;
+        let status = process.child.wait().await.map_err(|error| {
+            ApiError::upstream(format!("Cannot wait for agent-host version: {error}"))
+        })?;
+        let output = std::str::from_utf8(&bytes).unwrap_or("").trim();
+        if status.success()
+            && bytes.len() <= 8192
+            && output
+                .strip_prefix("grok ")
+                .and_then(|value| value.split_ascii_whitespace().next())
+                .is_some_and(|version| version.starts_with("2."))
+        {
+            Ok(())
+        } else {
+            Err(ApiError::upstream(
+                "Unsupported agent-host CLI; unified grok 2.x is required",
+            ))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), operation)
+        .await
+        .map_err(|_| ApiError::upstream("agent-host version check timed out"))?
+}
+
+pub(crate) fn cli_command(binary: &Path, name: &str) -> Result<Command, ApiError> {
+    tracing::debug!(cli = name, requested = ?binary, "cli request");
     #[cfg(windows)]
     {
-        let launcher = windows_cli_path(binary, _name)?;
+        let launcher = windows_cli_path(binary, name)?;
         let extension = launcher
             .extension()
             .and_then(|value| value.to_str())
@@ -128,7 +177,7 @@ pub(crate) fn cli_command(binary: &Path, _name: &str) -> Result<Command, ApiErro
             let script = launcher.with_extension("ps1");
             if !script.is_file() {
                 return Err(ApiError::upstream(format!(
-                    "{_name} .cmd launcher needs its sibling .ps1 script; use a native .exe or reinstall the CLI"
+                    "{name} .cmd launcher needs its sibling .ps1 script; use a native .exe or reinstall the CLI"
                 )));
             }
             Some(script)
@@ -138,10 +187,10 @@ pub(crate) fn cli_command(binary: &Path, _name: &str) -> Result<Command, ApiErro
             None
         } else {
             return Err(ApiError::upstream(format!(
-                "Unsupported Windows {_name} launcher; use a .exe, .ps1, or .cmd with a sibling .ps1"
+                "Unsupported Windows {name} launcher; use a .exe, .ps1, or .cmd with a sibling .ps1"
             )));
         };
-        tracing::debug!(cli = _name, launcher = ?launcher, script = ?script, "cli launcher");
+        tracing::debug!(cli = name, launcher = ?launcher, script = ?script, "cli launcher");
         if let Some(script) = script {
             let mut command = Command::new(windows_system_tool(
                 r"WindowsPowerShell\v1.0\powershell.exe",
@@ -182,10 +231,10 @@ impl Process {
             tracing::debug!(program = ?command.as_std().get_program(), kind = ?error.kind(), os_error = ?error.raw_os_error(), error = %error, "cli spawn failed");
             if error.kind() == std::io::ErrorKind::NotFound {
                 ApiError::upstream(
-                    "cursor-agent binary not found; set --cursor-agent to its installed path",
+                     "grok binary not found; set --grok-agent to its installed native path",
                 )
             } else {
-                ApiError::upstream(format!("Cannot start cursor-agent: {error}"))
+                ApiError::upstream(format!("Cannot start CLI: {error}"))
             }
         })?;
         let pid = child.id();
@@ -203,7 +252,7 @@ impl Process {
             if let Err(error) = killpg(Pid::from_raw(pid), Signal::SIGKILL)
                 && error != nix::errno::Errno::ESRCH
             {
-                tracing::warn!(%error, pid, "could not kill cursor-agent process group");
+                tracing::warn!(%error, pid, "could not kill agent-host process group");
             }
         }
         #[cfg(windows)]
@@ -221,15 +270,15 @@ impl Process {
             match result {
                 Ok(status) if status.success() => (),
                 Ok(status) => {
-                    tracing::debug!(%status, pid, "taskkill failed or cursor-agent already exited")
+                    tracing::debug!(%status, pid, "taskkill failed or agent-host already exited")
                 }
                 Err(error) => {
-                    tracing::warn!(%error, pid, "could not terminate cursor-agent process tree")
+                    tracing::warn!(%error, pid, "could not terminate agent-host process tree")
                 }
             }
         }
         if let Err(error) = self.child.start_kill() {
-            tracing::debug!(%error, "cursor-agent already exited or could not be killed");
+            tracing::debug!(%error, "agent-host already exited or could not be killed");
         }
     }
 }

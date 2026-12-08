@@ -10,6 +10,8 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    pub upstream_code: Option<i32>,
+    pub details: Option<Box<Value>>,
 }
 
 impl ApiError {
@@ -18,6 +20,8 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            upstream_code: None,
+            details: None,
         }
     }
 
@@ -26,48 +30,45 @@ impl ApiError {
     }
 
     pub fn upstream(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_GATEWAY, "cursor_agent_error", message)
+        Self::new(StatusCode::BAD_GATEWAY, "grok_agent_error", message)
+    }
+
+    pub fn from_protocol(code: i32, message: &str, data: Option<Value>) -> Self {
+        let mut text = message.to_owned();
+        if let Some(data) = data.as_ref().filter(|data| !data.is_null()) {
+            let detail = data
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| data.to_string());
+            if !detail.is_empty() && detail != text {
+                text.push_str(": ");
+                text.push_str(&detail);
+            }
+        }
+        let mut error = if code == -32000 && message == "Authentication required" {
+            Self::new(StatusCode::UNAUTHORIZED, "grok_auth_required", text)
+        } else {
+            Self::upstream(text)
+        };
+        error.upstream_code = Some(code);
+        error.details = data.map(Box::new);
+        error
     }
 
     pub fn from_agent(message: &str) -> Self {
-        let lower = message.to_lowercase();
-        if let Some(hint) = [
-            "not logged in",
-            "unauthenticated",
-            "authentication required",
-            "authentication failed",
-            "invalid api key",
-            "unauthorized",
-            "login required",
-            "please log in",
-            "please login",
-            "token expired",
-            "token has expired",
-            "cursor-agent login",
-        ]
-        .into_iter()
-        .find(|needle| lower.contains(*needle))
-        {
-            tracing::debug!(
-                code = "cursor_auth_required",
-                hint,
-                inferred = true,
-                "agent error classified"
-            );
-            Self::new(
-                StatusCode::UNAUTHORIZED,
-                "cursor_auth_required",
-                "cursor-agent authentication failed. Run cursor-agent login as the proxy user.",
-            )
-        } else if lower.contains("cannot use this model") || lower.contains("model not found") {
-            Self::bad_request(message.chars().take(2000).collect::<String>())
-        } else {
-            Self::upstream(message.chars().take(2000).collect::<String>())
-        }
+        Self::upstream(message.chars().take(2000).collect::<String>())
     }
 
     pub fn body(&self) -> Value {
-        json!({"error": {"message": self.message, "type": self.code, "code": self.code}})
+        let mut result =
+            json!({"error": {"message": self.message, "type": self.code, "code": self.code}});
+        if let Some(code) = self.upstream_code {
+            result["error"]["upstream_code"] = json!(code);
+        }
+        if let Some(details) = &self.details {
+            result["error"]["details"] = details.as_ref().clone();
+        }
+        result
     }
 }
 

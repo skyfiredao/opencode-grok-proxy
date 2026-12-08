@@ -63,7 +63,6 @@ pub async fn detect(binary: &std::path::Path) -> Result<Version, String> {
         cli_command(binary, "OpenCode").map_err(|_| "Cannot resolve OpenCode CLI".to_owned())?;
     command
         .arg("--version")
-        .env_remove("CURSOR_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

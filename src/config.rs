@@ -11,21 +11,6 @@ use std::{
 const LIMIT: u64 = 8 * 1024 * 1024;
 static PUBLICATION: Mutex<()> = Mutex::new(());
 
-pub fn publish_context_limit(
-    path: &Path,
-    model: &str,
-    capacity: u64,
-    cancelled: &tokio_util::sync::CancellationToken,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    publish_context_limit_for(
-        crate::opencode::Version::V2,
-        path,
-        model,
-        capacity,
-        cancelled,
-    )
-}
-
 pub fn publish_context_limit_for(
     version: crate::opencode::Version,
     path: &Path,
@@ -77,7 +62,7 @@ fn context_limit_for(
     }
     let source = std::str::from_utf8(&previous)?;
     let parsed = parse(source)?;
-    let definition = parsed[version.providers()]["cursor-proxy"]
+    let definition = parsed[version.providers()]["grok-proxy"]
         .get("models")
         .and_then(Value::as_object)
         .and_then(|models| models.get(model));
@@ -99,7 +84,7 @@ fn context_limit_for(
     }
     let output = merge(
         source,
-        &serde_json::json!({(version.providers()):{"cursor-proxy":{"models":{(model):{"limit":limit}}}}}),
+        &serde_json::json!({(version.providers()):{"grok-proxy":{"models":{(model):{"limit":limit}}}}}),
     )?;
     Ok(persist(path, Some(previous), output, Some(cancelled))?.changed)
 }
@@ -286,45 +271,27 @@ pub fn merge(source: &str, patch: &Value) -> Result<String, String> {
     Ok(output)
 }
 
-fn remove_key(source: &str, key: &str) -> Result<String, String> {
-    let bytes = clean(source)?;
-    let (_, members, _) = fields(&bytes)?;
-    let Some(index) = members.iter().position(|(name, _)| name == key) else {
-        return Ok(source.to_owned());
+fn merge_value(target: &mut Value, patch: &Value) -> Result<(), String> {
+    let Some(patch) = patch.as_object() else {
+        return Err("Configuration patch must be an object".to_owned());
     };
-    let start = if index == 0 {
-        skip_space(&bytes, skip_space(&bytes, 0) + 1)
-    } else {
-        skip_space(&bytes, skip_space(&bytes, members[index - 1].1.end) + 1)
+    let Some(target) = target.as_object_mut() else {
+        return Err("Configuration node must be an object".to_owned());
     };
-    let end = members[index].1.end;
-    let next = skip_space(&bytes, end);
-    let mut output = source.to_owned();
-    if bytes.get(next) == Some(&b',') {
-        output.replace_range(start..next + 1, "");
-    } else {
-        output.replace_range(start..end, "");
-        if index > 0 {
-            output.remove(skip_space(&bytes, members[index - 1].1.end));
+    for (key, value) in patch {
+        if value.is_object() {
+            match target.get_mut(key) {
+                Some(current) if current.is_object() => merge_value(current, value)?,
+                Some(_) => return Err(format!("Configuration key {key} must be an object")),
+                None => {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        } else {
+            target.insert(key.clone(), value.clone());
         }
     }
-    parse(&output)?;
-    Ok(output)
-}
-
-fn model_reference(value: &Value) -> Option<Value> {
-    if let Some(model) = value
-        .as_str()
-        .and_then(|model| model.strip_prefix("lmstudio/"))
-    {
-        return Some(Value::String(format!("cursor-proxy/{model}")));
-    }
-    if value.get("providerID").and_then(Value::as_str) == Some("lmstudio") {
-        let mut model = value.clone();
-        model["providerID"] = Value::String("cursor-proxy".to_owned());
-        return Some(model);
-    }
-    None
+    Ok(())
 }
 
 pub fn default_path() -> Result<PathBuf, String> {
@@ -377,15 +344,6 @@ fn create_file(path: &Path) -> Result<fs::File, std::io::Error> {
     options.open(path)
 }
 
-pub fn configure(
-    path: &Path,
-    base_url: Option<&str>,
-    token: Option<&str>,
-    models: &[crate::models::Model],
-) -> Result<Configured, Box<dyn std::error::Error>> {
-    configure_for(crate::opencode::Version::V2, path, base_url, token, models)
-}
-
 pub fn configure_for(
     version: crate::opencode::Version,
     path: &Path,
@@ -397,7 +355,7 @@ pub fn configure_for(
         .lock()
         .map_err(|_| "Configuration publication lock poisoned")?;
     if models.is_empty() {
-        return Err("Cannot configure cursor-proxy with an empty model catalog".into());
+        return Err("Cannot configure grok-proxy with an empty model catalog".into());
     }
     let path = if path.exists() {
         fs::canonicalize(path)?
@@ -429,52 +387,12 @@ pub fn configure_for(
         None => "{}\n",
     };
     let original = parse(source)?;
-    let legacy = original.pointer("/providers/lmstudio").filter(|provider| {
-        version == crate::opencode::Version::V2
-            && provider.get("name").and_then(Value::as_str) == Some("Cursor Proxy")
-            && provider.get("package").and_then(Value::as_str)
-                == Some("@opencode/ai/providers/openai-compatible")
-            && provider
-                .pointer("/compatibility/reasoningField")
-                .and_then(Value::as_str)
-                == Some("reasoning_content")
-            && provider
-                .pointer("/settings/baseURL")
-                .and_then(Value::as_str)
-                .is_some()
-    });
-    if let Some(legacy) = legacy {
-        let generated = legacy.as_object().is_some_and(|provider| {
-            provider
-                .keys()
-                .all(|key| ["name", "package", "compatibility", "settings"].contains(&key.as_str()))
-        }) && legacy
-            .get("settings")
-            .and_then(Value::as_object)
-            .is_some_and(|settings| {
-                settings
-                    .keys()
-                    .all(|key| ["baseURL", "apiKey"].contains(&key.as_str()))
-            })
-            && legacy
-                .get("compatibility")
-                .and_then(Value::as_object)
-                .is_some_and(|compatibility| compatibility.len() == 1);
-        if !generated {
-            return Err("Legacy Cursor Proxy entry under lmstudio contains custom settings; migrate those settings to cursor-proxy before retrying".into());
-        }
-    }
-    let target = &original[version.providers()]["cursor-proxy"];
-    let other = &original[version.other().providers()]["cursor-proxy"];
+    let target = &original[version.providers()]["grok-proxy"];
+    let other = &original[version.other().providers()]["grok-proxy"];
     let endpoint = base_url
         .or_else(|| {
             target[version.settings()]
                 .get("baseURL")
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            legacy
-                .and_then(|provider| provider.pointer("/settings/baseURL"))
                 .and_then(Value::as_str)
         })
         .or_else(|| {
@@ -510,35 +428,24 @@ pub fn configure_for(
                 .and_then(Value::as_str)
         })
         .or_else(|| {
-            legacy
-                .filter(|provider| {
-                    provider
-                        .pointer("/settings/baseURL")
-                        .and_then(Value::as_str)
-                        .is_some_and(|url| url.trim_end_matches('/') == endpoint)
-                })
-                .and_then(|provider| provider.pointer("/settings/apiKey"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
             same_endpoint
                 .then(|| other_settings["apiKey"].as_str())
                 .flatten()
         });
     let mut patch =
-        crate::models::provider_config_for(version, models, endpoint, token, "cursor-proxy");
+        crate::models::provider_config_for(version, models, endpoint, token, "grok-proxy");
     {
-        let definitions = patch[version.providers()]["cursor-proxy"]
+        let definitions = patch[version.providers()]["grok-proxy"]
             .get_mut("models")
             .and_then(Value::as_object_mut)
             .ok_or("Invalid generated model configuration")?;
         for (id, definition) in definitions {
             if let Some(source) = other.get("models").and_then(|models| models.get(id)) {
                 let inherited = translate_model(source, version, same_endpoint);
-                *definition = parse(&merge(&serde_json::to_string(definition)?, &inherited)?)?;
+                merge_value(definition, &inherited)?;
             }
             if let Some(overrides) = target.get("models").and_then(|models| models.get(id)) {
-                *definition = parse(&merge(&serde_json::to_string(definition)?, overrides)?)?;
+                merge_value(definition, overrides)?;
             }
             if version == crate::opencode::Version::V1 {
                 if let Some(limit) = definition.get_mut("limit").and_then(Value::as_object_mut) {
@@ -559,32 +466,7 @@ pub fn configure_for(
             .ok_or("Invalid generated configuration")?
             .remove("$schema");
     }
-    let mut working = source.to_owned();
-    if legacy.is_some() {
-        let bytes = clean(source)?;
-        let (_, members, _) = fields(&bytes)?;
-        let (_, span) = members
-            .iter()
-            .find(|(name, _)| name == "providers")
-            .ok_or("Missing provider configuration")?;
-        working.replace_range(
-            span.clone(),
-            &remove_key(&source[span.clone()], "lmstudio")?,
-        );
-        if let Some(model) = original.get("model").and_then(model_reference) {
-            patch["model"] = model;
-        }
-        for collection in ["agents", "commands"] {
-            if let Some(entries) = original.get(collection).and_then(Value::as_object) {
-                for (name, entry) in entries {
-                    if let Some(model) = entry.get("model").and_then(model_reference) {
-                        patch[collection][name] = serde_json::json!({"model": model});
-                    }
-                }
-            }
-        }
-    }
-    let output = merge(&working, &patch)?;
+    let output = merge(source, &patch)?;
     if output == source {
         return Ok(Configured {
             path,
@@ -678,7 +560,7 @@ fn persist(
         .to_string_lossy();
     let backup = previous.as_ref().map(|_| {
         parent.join(format!(
-            "{name}.cursor-proxy-{stamp}-{}.bak",
+            "{name}.grok-proxy-{stamp}-{}.bak",
             std::process::id()
         ))
     });
@@ -689,7 +571,7 @@ fn persist(
         file.sync_all()?;
     }
     let temporary = parent.join(format!(
-        ".{name}.cursor-proxy-{stamp}-{}.tmp",
+        ".{name}.grok-proxy-{stamp}-{}.tmp",
         std::process::id()
     ));
     let mut file = create_file(&temporary)?;
@@ -719,9 +601,10 @@ fn persist(
         && let Err(error) = fs::remove_file(&temporary)
         && error.kind() != ErrorKind::NotFound
     {
-        eprintln!(
-            "Cannot remove temporary configuration {}: {error}",
-            temporary.display()
+        tracing::warn!(
+            path = %temporary.display(),
+            %error,
+            "cannot remove temporary configuration"
         );
     }
     result?;

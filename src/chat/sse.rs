@@ -53,7 +53,7 @@ pub async fn respond(
     let first = rx
         .recv()
         .await
-        .ok_or_else(|| ApiError::upstream("cursor-agent produced no response"))?;
+        .ok_or_else(|| ApiError::upstream("agent-host produced no response"))?;
     if let Update::Error(error) = &first {
         return Err(error.clone());
     }
@@ -94,7 +94,7 @@ pub async fn respond(
                 }
                 None => {
                     return Err(ApiError::upstream(
-                        "cursor-agent response ended without a final result",
+                        "agent-host response ended without a final result",
                     ));
                 }
             }
@@ -159,7 +159,7 @@ pub async fn respond(
                 }
                 None => {
                     let error =
-                        ApiError::upstream("cursor-agent stream ended without a final result");
+                        ApiError::upstream("agent-host stream ended without a final result");
                     let _delivered = send(&tx, error.body()).await;
                     return;
                 }

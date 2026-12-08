@@ -72,7 +72,7 @@ fn patch_count(commit: &str) -> Option<u64> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=CURSOR_PROXY_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=GROK_PROXY_BUILD_COMMIT");
     for reference in [
         Some("HEAD".to_owned()),
         git(&["symbolic-ref", "-q", "HEAD"]),
@@ -91,16 +91,16 @@ fn main() {
             println!("cargo:rerun-if-changed={path}");
         }
     }
-    let commit = std::env::var("CURSOR_PROXY_BUILD_COMMIT")
+    let commit = std::env::var("GROK_PROXY_BUILD_COMMIT")
         .ok()
         .filter(|value| !value.is_empty())
         .or_else(|| git(&["rev-parse", "--verify", "HEAD"]))
         .filter(|value| value.len() >= 7 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .unwrap_or_else(|| {
-            println!("cargo:warning=Git SHA unavailable; set CURSOR_PROXY_BUILD_COMMIT for build identification");
+            println!("cargo:warning=Git SHA unavailable; set GROK_PROXY_BUILD_COMMIT for build identification");
             "unknown".to_owned()
         });
-    println!("cargo:rustc-env=CURSOR_PROXY_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=GROK_PROXY_BUILD_COMMIT={commit}");
     let patch = patch_count(&commit).map(|value| value.to_string()).unwrap_or_else(|| {
         if commit != "unknown" {
             println!("cargo:warning=Complete project history unavailable; using the manifest patch version");
@@ -108,7 +108,7 @@ fn main() {
         env!("CARGO_PKG_VERSION_PATCH").to_owned()
     });
     println!(
-        "cargo:rustc-env=CURSOR_PROXY_BUILD_VERSION={}.{}.{}+{}",
+        "cargo:rustc-env=GROK_PROXY_BUILD_VERSION={}.{}.{}+{}",
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),
         patch,

@@ -1,5 +1,5 @@
 use crate::{
-    agent::{AgentConfig, Process, cursor_command},
+    agent::{AgentConfig, Process, native_command},
     chat::ExecutionMode,
     error::ApiError,
 };
@@ -38,12 +38,26 @@ pub enum Event {
 #[derive(Default)]
 struct Permissions {
     session: String,
-    server: String,
-    tools: HashSet<String>,
+    server: Option<String>,
+    active: bool,
     calls: HashMap<(String, String), String>,
     // Consumed MCP grants must not fall through to native-tool approval.
     mcp_calls: HashSet<(String, String)>,
-    allow_cursor_tools: bool,
+    allow_grok_tools: bool,
+}
+
+fn is_mcp_call(input: &Value) -> bool {
+    input["variant"] == "MCPTool" || input.get("tool_name").is_some()
+}
+
+impl Permissions {
+    fn mcp_tool<'a>(&self, input: &'a Value) -> Option<&'a str> {
+        let server = self.server.as_deref()?;
+        input["tool_name"]
+            .as_str()?
+            .strip_prefix(&format!("{server}__"))
+            .filter(|tool| !tool.is_empty())
+    }
 }
 
 pub struct Connection {
@@ -57,12 +71,12 @@ pub struct Connection {
     approval_cancelled: Arc<AtomicBool>,
     tool_activity: Arc<AtomicUsize>,
     timeout: Duration,
-    allow_cursor_tools: bool,
+    allow_grok_tools: bool,
     pub capabilities: Value,
 }
 
 fn protocol_error(error: agent_client_protocol::Error) -> ApiError {
-    ApiError::from_agent(&error.message)
+    ApiError::from_protocol(error.code.into(), &error.message, error.data)
 }
 
 struct PendingRequest(Option<RequestCancellationHandle>);
@@ -101,21 +115,20 @@ impl Connection {
     pub async fn open(
         config: &AgentConfig,
         workspace: &Path,
-        model: &str,
+        model: Option<&str>,
     ) -> Result<Self, ApiError> {
-        let mut command = cursor_command(&config.binary)?;
-        command
-            .arg("--model")
-            .arg(model)
-            .arg("--workspace")
-            .arg(workspace);
-        if config.trusted_workspace.as_deref() == Some(workspace) {
-            command.arg("--trust");
+        let mut command = native_command(&config.binary)?;
+        command.arg("--cwd").arg(workspace).arg("--no-memory");
+        if !config.allow_grok_tools {
+            command.arg("--disable-web-search");
+        }
+        command.arg("agent").arg("--no-leader");
+        if let Some(model) = model {
+            command.arg("--model").arg(model);
         }
         command
-            .arg("acp")
+            .arg("stdio")
             .current_dir(workspace)
-            .env_remove("CURSOR_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -191,11 +204,10 @@ impl Connection {
                         if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
                             notification_activity.fetch_add(1, Ordering::Relaxed);
                         }
-                        if let (Some(id), Some(server)) = (
-                            update["toolCallId"].as_str(), update["rawInput"]["providerIdentifier"].as_str(),
-                        ) {
+                        if is_mcp_call(&update["rawInput"])
+                            && let Some(id) = update["toolCallId"].as_str() {
                             let mut state = permission_updates.lock().await;
-                            if params["sessionId"].as_str() == Some(state.session.as_str()) {
+                            if state.active && params["sessionId"].as_str() == Some(state.session.as_str()) {
                                 let key = (state.session.clone(), id.to_owned());
                                 if id.len() > 256 || (state.mcp_calls.len() >= 1024 && !state.mcp_calls.contains(&key)) {
                                     state.calls.clear();
@@ -203,10 +215,9 @@ impl Connection {
                                     return Err(agent_client_protocol::Error::internal_error().data("ACP pending permission limit exceeded"));
                                 }
                                 state.mcp_calls.insert(key.clone());
-                                if state.server == server
-                                    && let Some(tool) = update["rawInput"]["toolName"].as_str().filter(|tool| state.tools.contains(*tool))
-                                {
-                                    state.calls.insert(key, tool.to_owned());
+                                if let Some(tool) = state.mcp_tool(&update["rawInput"]) {
+                                    let tool = tool.to_owned();
+                                    state.calls.insert(key, tool);
                                 }
                             }
                         }
@@ -249,14 +260,16 @@ impl Connection {
                                 return responder.respond(json!({"outcome":{"outcome":"cancelled"}}));
                             }
                             let session = state.session.clone();
-                            let permitted = if !session.is_empty() && params["sessionId"].as_str() == Some(session.as_str()) {
+                            let permitted = if state.active && !session.is_empty() && params["sessionId"].as_str() == Some(session.as_str()) {
                                 params["toolCall"]["toolCallId"].as_str()
                                     .filter(|id| !id.is_empty() && id.len() <= 256)
                                     .is_some_and(|id| {
                                         let key = (session, id.to_owned());
-                                        let bridged = state.calls.remove(&key).is_some_and(|tool| state.tools.contains(&tool));
-                                        bridged || (state.allow_cursor_tools && !state.mcp_calls.contains(&key)
-                                            && params["toolCall"]["rawInput"].get("providerIdentifier").is_none())
+                                        let raw = &params["toolCall"]["rawInput"];
+                                        let bridged = state.calls.remove(&key)
+                                            .is_some_and(|tool| state.mcp_tool(raw) == Some(tool.as_str()));
+                                        bridged || (state.allow_grok_tools && !state.mcp_calls.contains(&key)
+                                            && !is_mcp_call(raw))
                                     })
                             } else { false };
                             let kind = if permitted { "allow_once" } else { "reject_once" };
@@ -266,7 +279,7 @@ impl Connection {
                                 None => json!({"outcome":{"outcome":"cancelled"}}),
                             }
                         }
-                        "cursor/ask_question" => json!({"outcome":{"outcome":"skipped","reason":"No interactive Cursor UI in this proxy"}}),
+                        "cursor/ask_question" => json!({"outcome":{"outcome":"skipped","reason":"No interactive Grok UI in this proxy"}}),
                         "cursor/create_plan" => json!({"outcome":{"outcome":"rejected","reason":"Plan approval remains with the client"}}),
                         _ => return responder.respond_with_error(agent_client_protocol::Error::method_not_found()),
                     };
@@ -334,7 +347,7 @@ impl Connection {
             worker: Some(worker),
             permissions,
             approval_cancelled,
-            allow_cursor_tools: config.allow_cursor_tools,
+            allow_grok_tools: config.allow_grok_tools,
             tool_activity,
             timeout: config.timeout,
             capabilities: Value::Null,
@@ -342,15 +355,44 @@ impl Connection {
         let _owned_stop = startup_guard.disarm();
         let initialized = tokio::time::timeout(config.timeout, connection.call("initialize", json!({
             "protocolVersion":1,
-            "clientInfo":{"name":"cursor-proxy","version":env!("CARGO_PKG_VERSION")},
+            "clientInfo":{"name":"grok-proxy","version":env!("CARGO_PKG_VERSION")},
             "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"_meta":{"parameterizedModelPicker":true}},
         }))).await.map_err(|_| ApiError::upstream("ACP initialization timed out"))??;
         if initialized["protocolVersion"] != 1 {
             return Err(ApiError::upstream(
-                "Cursor ACP protocol version is not supported",
+                "agent-host ACP protocol version is not supported",
             ));
         }
         connection.capabilities = initialized["agentCapabilities"].clone();
+        let methods = initialized["authMethods"].as_array().ok_or_else(|| {
+            ApiError::upstream("agent-host did not advertise authentication methods")
+        })?;
+        let safe_method = |id: &str| {
+            matches!(id, "cached_token" | "xai.api_key")
+                && methods.iter().any(|method| method["id"] == id)
+        };
+        let method = initialized
+            .pointer("/_meta/defaultAuthMethodId")
+            .and_then(Value::as_str)
+            .filter(|id| safe_method(id))
+            .or_else(|| {
+                ["cached_token", "xai.api_key"]
+                    .into_iter()
+                    .find(|id| safe_method(id))
+            })
+            .ok_or_else(|| {
+                ApiError::new(
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "grok_auth_required",
+                    "agent-host has no saved headless authentication; run grok login separately",
+                )
+            })?;
+        connection
+            .call(
+                "authenticate",
+                json!({"methodId":method,"_meta":{"headless":true}}),
+            )
+            .await?;
         Ok(connection)
     }
 
@@ -470,30 +512,25 @@ impl Connection {
             .map_err(protocol_error)
     }
 
-    pub async fn allow_tools(
-        &self,
-        session: &str,
-        server: &str,
-        tools: impl IntoIterator<Item = String>,
-        mode: ExecutionMode,
-    ) {
+    pub async fn begin_turn(&self, session: &str, server: Option<&str>, mode: ExecutionMode) {
         let mut state = self.permissions.lock().await;
         state.calls.clear();
         if state.session != session {
             state.mcp_calls.clear();
         }
         state.session = session.to_owned();
-        state.server = server.to_owned();
-        state.tools = tools.into_iter().collect();
-        state.allow_cursor_tools = self.allow_cursor_tools && mode == ExecutionMode::Build;
+        state.server = server.map(str::to_owned);
+        state.active = true;
+        state.allow_grok_tools = self.allow_grok_tools && mode == ExecutionMode::Build;
         self.approval_cancelled.store(false, Ordering::Relaxed);
     }
 
-    pub async fn revoke_tools(&self) {
+    pub async fn end_turn(&self) {
         let mut state = self.permissions.lock().await;
         state.calls.clear();
-        state.tools.clear();
-        state.allow_cursor_tools = false;
+        state.active = false;
+        state.server = None;
+        state.allow_grok_tools = false;
     }
 
     pub async fn next(&mut self) -> Option<Event> {

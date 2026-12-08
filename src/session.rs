@@ -65,7 +65,7 @@ fn logical_history(messages: &[Message]) -> Vec<Message> {
         .iter()
         .filter(|message| {
             !matches!(message.role.as_str(), "system" | "developer")
-                && message.mode_reminder().is_none()
+                && message.mode_update().is_none()
         })
         .cloned()
         .collect()
@@ -88,7 +88,12 @@ fn continuation(mapping: &Mapping, boundaries: &[String]) -> bool {
         && (!mapping.ready || mapping.history_len < boundaries.len())
 }
 
-fn new_prompt(request: &ChatRequest, skip: usize, previous_instructions: &str) -> String {
+fn new_prompt(
+    request: &ChatRequest,
+    skip: usize,
+    previous_instructions: &str,
+    has_tools: bool,
+) -> String {
     let mut text = if skip == 0 {
         render_history(&request.messages)
     } else {
@@ -106,14 +111,14 @@ fn new_prompt(request: &ChatRequest, skip: usize, previous_instructions: &str) -
             .messages
             .iter()
             .rev()
-            .find(|message| message.mode_reminder().is_some())
+            .find(|message| message.mode_update().is_some())
         {
             messages.push(reminder.clone());
         }
         messages.extend(logical_history(&request.messages).into_iter().skip(skip));
         render_history(&messages)
     };
-    if !request.tools.is_empty() {
+    if has_tools {
         text.push_str("\nUse opencode-provided tools via the opencode MCP server. opencode checks their permissions in both Plan and Build modes.");
     }
     text
@@ -180,8 +185,8 @@ fn assistant(text: &str, calls: Vec<ToolCall>) -> Message {
 fn timeout_error() -> ApiError {
     ApiError::new(
         StatusCode::GATEWAY_TIMEOUT,
-        "cursor_agent_timeout",
-        "Cursor ACP conversation timed out",
+        "grok_agent_timeout",
+        "agent-host conversation timed out",
     )
 }
 
@@ -219,7 +224,7 @@ impl SessionStore {
         let database = Database::open(
             path.parent()
                 .ok_or_else(|| ApiError::bad_request("Configuration directory missing"))?
-                .join("cursor-proxy/sessions.db"),
+                .join("grok-proxy/sessions.db"),
         )
         .await?;
         database.cleanup(Default::default()).await?;
@@ -263,7 +268,7 @@ impl SessionStore {
         .await
         .is_err()
         {
-            tracing::warn!("Cursor session shutdown deadline exceeded");
+            tracing::warn!("Grok session shutdown deadline exceeded");
         }
     }
 
@@ -279,7 +284,7 @@ impl SessionStore {
         // Keep correlation fields available with warning-only filters.
         let span = tracing::error_span!("chat",
             oc = request.session_id.as_deref().unwrap_or("-"), model = ?model,
-            cursor = tracing::field::Empty);
+            grok = tracing::field::Empty);
         tokio::spawn(async move {
             let started = Instant::now();
             let timeout = config.timeout;
@@ -452,7 +457,7 @@ impl SessionStore {
                     owner: request.session_id.clone(),
                     workspace: workspace.clone(),
                     model: request.model(),
-                    cursor_id: String::new(),
+                    grok_id: String::new(),
                     history_hash: boundaries.last().cloned().unwrap_or_else(|| hash("[]")),
                     history_len: history.len(),
                     instructions_hash: instructions.clone(),
@@ -527,7 +532,7 @@ impl SessionStore {
                 },
             );
             drop(entries);
-            if !mapping.cursor_id.is_empty() {
+            if !mapping.grok_id.is_empty() {
                 match self.database.refresh(&mapping).await {
                     Ok(Some(current)) if continuation(&current, &boundaries) => mapping = current,
                     result => {
@@ -654,11 +659,12 @@ impl SessionStore {
             _ = async { if let Some(output) = outlet.as_ref() { output.closed().await } else { std::future::pending::<()>().await } } => return Err(ApiError::upstream("Client disconnected during ACP setup")),
             result = tokio::time::timeout_at(deadline, Runtime::open(&config, &mut mapping, &request, deadline).instrument(span.clone())) => result.map_err(|_| timeout_error())??,
         };
-        span.record("cursor", runtime.session.as_str());
+        span.record("grok", runtime.session.as_str());
         let prompt = new_prompt(
             &request,
             if restored { skip } else { 0 },
             &mapping.instructions_hash,
+            runtime.has_tools,
         );
         mapping.instructions_hash = instruction_hash(&request.messages);
         self.remember(&mut mapping, &request, None).await?;
@@ -668,7 +674,6 @@ impl SessionStore {
             .bridge
             .as_ref()
             .map_or(0, |bridge| bridge.tool_activity());
-        let mut checkpoint_root = usage::baseline(&runtime.session).await;
         if *shutdown.borrow()
             || stop.is_cancelled()
             || outlet.as_ref().is_none_or(|output| output.is_closed())
@@ -709,7 +714,7 @@ impl SessionStore {
                     Input::Shutdown => return Err(ApiError::upstream("Proxy is shutting down")),
                     Input::Timeout => return Err(timeout_error()),
                     Input::Disconnected => return Err(ApiError::upstream("Client disconnected")),
-                    Input::Closed => return Err(ApiError::upstream("Cursor ACP connection closed")),
+                    Input::Closed => return Err(ApiError::upstream("agent-host ACP connection closed")),
                     Input::ToolCancelled => return Err(ApiError::upstream("MCP tool call was cancelled before its host result arrived")),
                     Input::Attach(None) => return Ok(()),
                     Input::Attach(Some(attachment)) => {
@@ -726,15 +731,14 @@ impl SessionStore {
                                 _ = async { if let Some(output) = outlet.as_ref() { output.closed().await } } => return Err(ApiError::upstream("Client disconnected")),
                                 result = runtime.prepare(&config, &mut mapping, &request, attachment.skip, deadline).instrument(span.clone()) => result,
                             };
-                            span.record("cursor", runtime.session.as_str());
+                            span.record("grok", runtime.session.as_str());
                             let skip = prepared?;
-                            let prompt = new_prompt(&request, skip, &mapping.instructions_hash);
+                            let prompt = new_prompt(&request, skip, &mapping.instructions_hash, runtime.has_tools);
                             mapping.instructions_hash = instruction_hash(&request.messages);
                             self.remember(&mut mapping, &request, None).await?;
                             self.publish_context(&runtime, request.model()).await;
                             activity = runtime.connection.tool_activity();
                             mcp_activity = runtime.bridge.as_ref().map_or(0, |bridge| bridge.tool_activity());
-                            checkpoint_root = usage::baseline(&runtime.session).await;
                             if *shutdown.borrow() || stop.is_cancelled() || outlet.as_ref().is_none_or(|output| output.is_closed()) {
                                 return Err(ApiError::upstream("Request cancelled before prompting"));
                             }
@@ -774,20 +778,17 @@ impl SessionStore {
                                 .ok_or_else(|| ApiError::bad_request("Missing pending tool result"))?;
                             call.reply.send(result.text()).map_err(|_| ApiError::upstream("MCP call expired before its host result arrived"))?;
                         }
-                        span.record("cursor", runtime.session.as_str());
+                        span.record("grok", runtime.session.as_str());
                         if let Some(accepted) = attachment.accepted { let _delivered = accepted.send(()); }
                     }
                     Input::Call(None) => return Err(ApiError::upstream("Internal MCP call channel closed")),
                     Input::Call(Some(call)) => {
-                        if repaired { return Err(ApiError::upstream("Cursor requested a host tool during final-answer recovery")); }
+                        if repaired { return Err(ApiError::upstream("agent-host requested a host tool during final-answer recovery")); }
                         if call.is_closed() { continue; }
-                        if !request.catalog()?.tools.iter().any(|tool| tool.name == call.call.function.name) {
-                            continue;
-                        }
                         let ordered = if let Some((method, params)) = &runtime.barrier {
                             Some(ordered(&runtime.connection, method, params.clone(), outlet.as_ref(), deadline, &mut shutdown).await?)
                         } else {
-                            return Err(ApiError::upstream("Cursor ACP cannot establish a tool handoff ordering barrier"));
+                            return Err(ApiError::upstream("agent-host cannot establish a tool handoff ordering barrier"));
                         };
                         for event in runtime.connection.take_pending()? {
                             match event {
@@ -815,7 +816,7 @@ impl SessionStore {
                         called = true;
                         if let Some(output) = outlet.take() {
                             send(&output, Update::Tools(vec![pending[0].call.clone()]), deadline, &mut shutdown).await?;
-                            let usage = usage::resolve(reported_usage.clone(), context_usage.clone(), &runtime.session, &checkpoint_root).await;
+                            let usage = usage::resolve(reported_usage.clone(), context_usage.clone());
                             send(&output, Update::Done(usage), deadline, &mut shutdown).await?;
                         }
                         deadline = tokio::time::Instant::now() + config.timeout;
@@ -824,7 +825,7 @@ impl SessionStore {
                     Input::Acp(Some(Event::Exited(error))) => return Err(error),
                     Input::Acp(Some(Event::Notification(value))) => {
                         if value["sessionId"] != runtime.session || idle { continue; }
-                        if repaired && (runtime.connection.tool_activity() != activity || runtime.bridge.as_ref().is_some_and(|bridge| bridge.tool_activity() != mcp_activity)) { return Err(ApiError::upstream("Cursor reported tool activity during final-answer recovery")); }
+                        if repaired && (runtime.connection.tool_activity() != activity || runtime.bridge.as_ref().is_some_and(|bridge| bridge.tool_activity() != mcp_activity)) { return Err(ApiError::upstream("agent-host reported tool activity during final-answer recovery")); }
                         let update = &value["update"];
                         if let Some(usage) = Usage::context_update(update) { context_usage = Some(usage); }
                         let kind = update["sessionUpdate"].as_str().unwrap_or("");
@@ -841,18 +842,45 @@ impl SessionStore {
                     Input::Acp(Some(Event::Finished(result))) => {
                         if idle { continue; }
                         let result = result?;
-                        if result["stopReason"] != "end_turn" { return Err(ApiError::upstream(format!("Cursor ACP stopped: {}", result["stopReason"]))); }
-                        if let Some(current) = Usage::reported(&result["usage"]) {
-                            if let Some(previous) = reported_usage.as_mut() { previous.accumulate_reported(&current); }
-                            else { reported_usage = Some(current); }
+                        if result["stopReason"] != "end_turn" {
+                            let reason = result["stopReason"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| result["stopReason"].to_string());
+                            let mut message = format!("agent-host stopped: {reason}");
+                            if let Some(category) = result
+                                .pointer("/_meta/cancellationCategory")
+                                .and_then(Value::as_str)
+                                && !category.is_empty()
+                            {
+                                message.push_str(&format!(" ({category})"));
+                            }
+                            if let Some(context) = result
+                                .pointer("/_meta/cancellationContext")
+                                .and_then(Value::as_str)
+                                && !context.is_empty()
+                            {
+                                message.push_str(&format!(": {context}"));
+                            }
+                            let mut error = ApiError::upstream(message);
+                            if let Some(meta) = result.get("_meta").filter(|meta| !meta.is_null()) {
+                                error.details = Some(Box::new(meta.clone()));
+                            }
+                            return Err(error);
+                        }
+                        if let Some(mut current) = Usage::from_prompt_meta(&result["_meta"]) {
+                            if let Some(previous) = reported_usage.as_ref() {
+                                current.usage_is_incomplete |= previous.usage_is_incomplete;
+                            }
+                            reported_usage = Some(current);
                         }
                         if !called { request.check_tool_choice(&[])?; }
                         if !pending.is_empty() { return Err(ApiError::upstream("ACP prompt ended with pending host tools")); }
-                        if repaired && (runtime.connection.tool_activity() != activity || runtime.bridge.as_ref().is_some_and(|bridge| bridge.tool_activity() != mcp_activity)) { return Err(ApiError::upstream("Cursor reported tool activity during final-answer recovery")); }
+                        if repaired && (runtime.connection.tool_activity() != activity || runtime.bridge.as_ref().is_some_and(|bridge| bridge.tool_activity() != mcp_activity)) { return Err(ApiError::upstream("agent-host reported tool activity during final-answer recovery")); }
                         if text.is_empty() && !called {
                             if saw_thought && !repaired && runtime.host_calls.is_empty() && runtime.connection.tool_activity() == activity && runtime.bridge.as_ref().is_none_or(|bridge| bridge.tool_activity() == mcp_activity) {
                                 repaired = true;
-                                runtime.connection.revoke_tools().await;
+                                runtime.connection.end_turn().await;
                                 if let Some(bridge) = &runtime.bridge { bridge.end_turn()?; }
                                 if runtime.connection.tool_activity() != activity || runtime.bridge.as_ref().is_some_and(|bridge| bridge.tool_activity() != mcp_activity) || !runtime.host_calls.is_empty() {
                                     return Err(ApiError::upstream("Tool activity arrived before final-answer recovery"));
@@ -864,10 +892,10 @@ impl SessionStore {
                                 runtime.connection.prompt(&runtime.session, FINAL_ANSWER_PROMPT)?;
                                 continue;
                             }
-                            return Err(ApiError::upstream("Cursor ACP ended the turn without reply text"));
+                            return Err(ApiError::upstream("agent-host ended the turn without reply text"));
                         }
-                        let usage = usage::resolve(reported_usage.clone(), context_usage.clone(), &runtime.session, &checkpoint_root).await;
-                        runtime.connection.revoke_tools().await;
+                        let usage = usage::resolve(reported_usage.clone(), context_usage.clone());
+                        runtime.connection.end_turn().await;
                         if let Some(bridge) = &runtime.bridge { bridge.end_turn()?; }
                         self.remember(&mut mapping, &request, Some(&text)).await?;
                         if let Some(output) = outlet.take() { send(&output, Update::Done(usage), deadline, &mut shutdown).await?; }
