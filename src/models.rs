@@ -9,10 +9,11 @@ use tokio::sync::{RwLock, watch};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
     pub name: String,
+    pub reasoning_efforts: Vec<String>,
 }
 
 #[derive(Default)]
@@ -125,6 +126,30 @@ impl ModelCache {
     }
 }
 
+fn parse_reasoning_efforts(model: &Value) -> Vec<String> {
+    let mut efforts = Vec::new();
+    let Some(options) = model
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().find(|item| item["id"] == "reasoning_effort"))
+        .and_then(|item| item["options"].as_array())
+    else {
+        return efforts;
+    };
+    for option in options {
+        let Some(value) = option.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            continue;
+        }
+        if !efforts.iter().any(|existing| existing == value) {
+            efforts.push(value.to_owned());
+        }
+    }
+    efforts
+}
+
 pub fn parse(output: &Value) -> Vec<Model> {
     output
         .get("models")
@@ -140,6 +165,7 @@ pub fn parse(output: &Value) -> Vec<Model> {
             Some(Model {
                 id: id.to_owned(),
                 name: name.to_owned(),
+                reasoning_efforts: parse_reasoning_efforts(model),
             })
         })
         .collect()
@@ -211,15 +237,31 @@ pub fn provider_config_for(
     let inventory: serde_json::Map<String, Value> = models
         .iter()
         .map(|m| {
-            (
-                m.id.clone(),
+            let mut definition = match version {
+                crate::opencode::Version::V1 => json!({"name":m.name,"tool_call":true,"reasoning":true,
+                    "interleaved":{"field":"reasoning_content"},"modalities":{"input":["text"],"output":["text"]}}),
+                crate::opencode::Version::V2 => json!({"name":m.name,
+                    "capabilities":{"tools":true,"input":["text"],"output":["text"]}}),
+            };
+            if !m.reasoning_efforts.is_empty() {
                 match version {
-                    crate::opencode::Version::V1 => json!({"name":m.name,"tool_call":true,"reasoning":true,
-                        "interleaved":{"field":"reasoning_content"},"modalities":{"input":["text"],"output":["text"]}}),
-                    crate::opencode::Version::V2 => json!({"name":m.name,
-                        "capabilities":{"tools":true,"input":["text"],"output":["text"]}}),
-                },
-            )
+                    crate::opencode::Version::V1 => {
+                        let variants: serde_json::Map<String, Value> = m
+                            .reasoning_efforts
+                            .iter()
+                            .map(|effort| (effort.clone(), json!({"reasoningEffort": effort})))
+                            .collect();
+                        definition["variants"] = Value::Object(variants);
+                    }
+                    crate::opencode::Version::V2 => {
+                        definition["capabilities"]["reasoning"] = json!({
+                            "supported": true,
+                            "effort": m.reasoning_efforts
+                        });
+                    }
+                }
+            }
+            (m.id.clone(), definition)
         })
         .collect();
     let mut providers = serde_json::Map::new();
@@ -236,4 +278,106 @@ pub fn provider_config_for(
     };
     providers.insert(provider.to_owned(), definition);
     json!({"$schema":"https://opencode.ai/config.json", (version.providers()):providers})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, provider_config_for};
+    use crate::opencode::Version;
+    use serde_json::json;
+
+    #[test]
+    fn parse_extracts_reasoning_effort_options_and_ignores_other_config_options() {
+        let catalog = json!({
+            "models": [
+                {
+                    "value": "gemini-4-neon",
+                    "name": "Gemini 4 Neon",
+                    "configOptions": [
+                        {
+                            "id": "reasoning_effort",
+                            "type": "select",
+                            "currentValue": "high",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"},
+                                {"value": "xhigh", "name": "Extra High"}
+                            ]
+                        },
+                        {
+                            "id": "fast",
+                            "type": "select",
+                            "currentValue": "false",
+                            "options": [
+                                {"value": "false", "name": "Standard"},
+                                {"value": "true", "name": "Fast"}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "value": "composer-2.5",
+                    "name": "Composer 2.5",
+                    "configOptions": []
+                },
+                {
+                    "value": "auto-smart",
+                    "name": "Auto",
+                    "configOptions": [
+                        {
+                            "id": "optimize_for",
+                            "type": "select",
+                            "options": [{"value": "balanced", "name": "Balance"}]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let models = parse(&catalog);
+        let v2 = provider_config_for(
+            Version::V2,
+            &models,
+            "http://127.0.0.1:32124/v1",
+            None,
+            "grok-proxy",
+        );
+        assert_eq!(
+            v2["providers"]["grok-proxy"]["models"]["gemini-4-neon"]["capabilities"]["reasoning"],
+            json!({"supported": true, "effort": ["low", "medium", "high", "xhigh"]})
+        );
+        assert!(
+            v2["providers"]["grok-proxy"]["models"]["composer-2.5"]["capabilities"]
+                .get("reasoning")
+                .is_none()
+        );
+        assert!(
+            v2["providers"]["grok-proxy"]["models"]["auto-smart"]["capabilities"]
+                .get("reasoning")
+                .is_none()
+        );
+
+        let v1 = provider_config_for(
+            Version::V1,
+            &models,
+            "http://127.0.0.1:32124/v1",
+            None,
+            "grok-proxy",
+        );
+        assert_eq!(
+            v1["provider"]["grok-proxy"]["models"]["gemini-4-neon"]["variants"],
+            json!({
+                "low": {"reasoningEffort": "low"},
+                "medium": {"reasoningEffort": "medium"},
+                "high": {"reasoningEffort": "high"},
+                "xhigh": {"reasoningEffort": "xhigh"}
+            })
+        );
+        assert!(
+            v1["provider"]["grok-proxy"]["models"]["composer-2.5"]
+                .get("variants")
+                .is_none()
+        );
+    }
 }

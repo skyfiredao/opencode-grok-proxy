@@ -44,3 +44,98 @@ pub fn resolve(reported: Option<Usage>, context: Option<Usage>) -> Option<Usage>
     }
     context
 }
+
+pub fn resolve_handoff(
+    reported: Option<Usage>,
+    context: Option<Usage>,
+    last_occupancy: Option<Usage>,
+) -> Option<Usage> {
+    if reported.is_some() {
+        return resolve(reported, context);
+    }
+    if let Some(context) = context {
+        if let Some(used) = context.context_used_tokens.filter(|&used| used > 0) {
+            return Some(context.with_context_occupancy(used));
+        }
+        return last_occupancy.or(Some(context));
+    }
+    last_occupancy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_handoff;
+    use crate::stream::Usage;
+    use serde_json::json;
+
+    #[test]
+    fn handoff_carries_forward_last_occupancy_when_turn_has_no_live_usage() {
+        let finished = Usage::from_prompt_meta(&json!({
+            "totalTokens": 183_116,
+            "usage": {
+                "inputTokens": 900_000,
+                "outputTokens": 1_200,
+                "modelCalls": 5
+            }
+        }))
+        .expect("finished usage");
+        let occupancy = finished.context_occupancy().expect("occupancy");
+        assert_eq!(occupancy, 183_116);
+        let mut last = Usage::default().with_context_occupancy(occupancy);
+        last.context_window = Some(1_000_000);
+
+        let handoff = resolve_handoff(None, None, Some(last)).expect("handoff usage");
+        assert_eq!(handoff.context_window, Some(1_000_000));
+        assert_eq!(
+            handoff.openai(),
+            json!({
+                "prompt_tokens": 183_116,
+                "completion_tokens": 0,
+                "total_tokens": 183_116
+            })
+        );
+    }
+
+    #[test]
+    fn handoff_prefers_live_context_update_over_previous_turn_occupancy() {
+        let mut last = Usage::default().with_context_occupancy(183_116);
+        last.context_window = Some(1_000_000);
+        let live = Usage::context_update(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 195_000,
+            "size": 1_000_000
+        }));
+
+        let handoff = resolve_handoff(None, live, Some(last)).expect("live handoff usage");
+        assert_eq!(handoff.context_window, Some(1_000_000));
+        assert_eq!(
+            handoff.openai(),
+            json!({
+                "prompt_tokens": 195_000,
+                "completion_tokens": 0,
+                "total_tokens": 195_000
+            })
+        );
+    }
+
+    #[test]
+    fn handoff_omits_usage_when_no_protocol_measurement_exists() {
+        assert!(resolve_handoff(None, None, None).is_none());
+    }
+
+    #[test]
+    fn context_occupancy_extracts_single_call_sum_and_rejects_zero() {
+        let single = Usage::from_prompt_meta(&json!({
+            "usage": {
+                "inputTokens": 15_108,
+                "outputTokens": 16,
+                "modelCalls": 1
+            }
+        }))
+        .expect("single-call usage");
+        assert_eq!(single.context_occupancy(), Some(15_124));
+        assert_eq!(Usage::default().context_occupancy(), None);
+        let zero = Usage::reported(&json!({"inputTokens": 0, "outputTokens": 0})).unwrap();
+        assert_eq!(zero.context_occupancy(), None);
+    }
+}

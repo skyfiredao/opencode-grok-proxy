@@ -512,7 +512,7 @@ fn translate_model(source: &Value, target: crate::opencode::Version, same_endpoi
             }
         }
     }
-    for (old, new) in [("tool_call", "tools"), ("reasoning", "reasoning")] {
+    for (old, new) in [("tool_call", "tools")] {
         if target == Version::V1 {
             if let Some(value) = source.get("capabilities").and_then(|cap| cap.get(new)) {
                 result[old] = value.clone();
@@ -520,6 +520,17 @@ fn translate_model(source: &Value, target: crate::opencode::Version, same_endpoi
         } else if let Some(value) = source.get(old) {
             result["capabilities"][new] = value.clone();
         }
+    }
+    if target == Version::V1 {
+        if let Some(value) = source
+            .get("capabilities")
+            .and_then(|cap| cap.get("reasoning"))
+            && let Some(supported) = value.as_bool().or_else(|| value["supported"].as_bool())
+        {
+            result["reasoning"] = serde_json::json!(supported);
+        }
+    } else if let Some(supported) = source.get("reasoning").and_then(Value::as_bool) {
+        result["capabilities"]["reasoning"]["supported"] = serde_json::json!(supported);
     }
     for direction in ["input", "output"] {
         if target == Version::V1 {
@@ -613,4 +624,94 @@ fn persist(
         backup,
         changed: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{configure_for, parse};
+    use crate::{models::Model, opencode::Version};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn configure_for_adds_reasoning_efforts_and_translates_v1_reasoning_safely() {
+        let dir =
+            std::env::temp_dir().join(format!("grok-proxy-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("opencode.jsonc");
+        fs::write(
+            &path,
+            r#"{
+  "provider": {
+    "grok-proxy": {
+      "options": {"baseURL": "http://127.0.0.1:32124/v1", "apiKey": "grok-agent"},
+      "models": {
+        "gemini-4-neon": {"name": "Gemini 4 Neon", "tool_call": true, "reasoning": true}
+      }
+    }
+  },
+  "providers": {
+    "grok-proxy": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "name": "Grok Proxy",
+      "settings": {"baseURL": "http://127.0.0.1:32124/v1", "apiKey": "grok-agent"},
+      "models": {
+        "gemini-4-neon": {
+          "name": "Gemini 4 Neon",
+          "capabilities": {"tools": true, "input": ["text"], "output": ["text"]},
+          "limit": {"context": 1000000}
+        }
+      }
+    }
+  }
+}"#,
+        )
+        .expect("write initial config");
+
+        let models = vec![Model {
+            id: "gemini-4-neon".to_owned(),
+            name: "Gemini 4 Neon".to_owned(),
+            reasoning_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        }];
+        let configured = configure_for(
+            Version::V2,
+            &path,
+            Some("http://127.0.0.1:32124/v1"),
+            None,
+            &models,
+        )
+        .expect("configure v2");
+        assert!(configured.changed);
+        let parsed = parse(&fs::read_to_string(&path).expect("read config")).expect("parse config");
+        assert_eq!(
+            parsed["providers"]["grok-proxy"]["models"]["gemini-4-neon"]["capabilities"]["reasoning"],
+            json!({"supported": true, "effort": ["low", "medium", "high", "xhigh"]})
+        );
+        assert_eq!(
+            parsed["providers"]["grok-proxy"]["models"]["gemini-4-neon"]["limit"]["context"],
+            json!(1_000_000)
+        );
+
+        let configured_v1 = configure_for(
+            Version::V1,
+            &path,
+            Some("http://127.0.0.1:32124/v1"),
+            None,
+            &models,
+        )
+        .expect("configure v1");
+        assert!(configured_v1.changed);
+        let parsed_v1 =
+            parse(&fs::read_to_string(&path).expect("read v1 config")).expect("parse v1 config");
+        assert_eq!(
+            parsed_v1["provider"]["grok-proxy"]["models"]["gemini-4-neon"]["reasoning"],
+            json!(true)
+        );
+        assert_eq!(
+            parsed_v1["provider"]["grok-proxy"]["models"]["gemini-4-neon"]["variants"]["medium"],
+            json!({"reasoningEffort": "medium"})
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

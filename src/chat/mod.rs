@@ -16,6 +16,7 @@ pub struct ChatRequest {
     #[serde(skip)]
     pub session_id: Option<String>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub messages: Vec<Message>,
     #[serde(default)]
     pub tools: Vec<Value>,
@@ -60,6 +61,10 @@ impl ChatRequest {
         self.model.as_deref().unwrap_or("").trim().to_owned()
     }
 
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort.as_deref()
+    }
+
     pub fn catalog(&self) -> Result<ToolCatalog, ApiError> {
         let mut catalog = ToolCatalog::parse(&self.tools)?;
         if self.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
@@ -84,6 +89,13 @@ impl ChatRequest {
     pub fn validate(&self) -> Result<(), ApiError> {
         if self.model().is_empty() {
             return Err(ApiError::bad_request("model must not be empty"));
+        }
+        if let Some(effort) = &self.reasoning_effort
+            && (effort.is_empty() || effort.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(ApiError::bad_request(
+                "reasoning_effort must be a non-empty token",
+            ));
         }
         if self.messages.is_empty() {
             return Err(ApiError::bad_request("messages must not be empty"));
@@ -147,5 +159,41 @@ impl ChatRequest {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatRequest;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    #[test]
+    fn chat_request_parses_and_validates_reasoning_effort() {
+        let valid: ChatRequest = serde_json::from_value(json!({
+            "model": "gemini-4-neon",
+            "reasoning_effort": "medium",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("valid request");
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.reasoning_effort(), Some("medium"));
+
+        let omitted: ChatRequest = serde_json::from_value(json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("omitted reasoning_effort");
+        assert!(omitted.validate().is_ok());
+        assert_eq!(omitted.reasoning_effort(), None);
+
+        let empty: ChatRequest = serde_json::from_value(json!({
+            "model": "gemini-4-neon",
+            "reasoning_effort": " ",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("empty reasoning_effort");
+        let error = empty.validate().expect_err("whitespace effort must fail");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 }

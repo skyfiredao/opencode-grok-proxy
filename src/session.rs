@@ -284,7 +284,11 @@ impl SessionStore {
         // Keep correlation fields available with warning-only filters.
         let span = tracing::error_span!("chat",
             oc = request.session_id.as_deref().unwrap_or("-"), model = ?model,
+            effort = tracing::field::Empty,
             grok = tracing::field::Empty);
+        if let Some(effort) = request.reasoning_effort() {
+            span.record("effort", effort);
+        }
         tokio::spawn(async move {
             let started = Instant::now();
             let timeout = config.timeout;
@@ -464,6 +468,8 @@ impl SessionStore {
                     ready: false,
                     created_at: now(),
                     last_used_at: now(),
+                    last_used_tokens: None,
+                    last_context_window: None,
                 });
             let skip = if mapping.ready {
                 mapping.history_len
@@ -660,6 +666,11 @@ impl SessionStore {
             result = tokio::time::timeout_at(deadline, Runtime::open(&config, &mut mapping, &request, deadline).instrument(span.clone())) => result.map_err(|_| timeout_error())??,
         };
         span.record("grok", runtime.session.as_str());
+        if request.reasoning_effort().is_none()
+            && let Some(effort) = runtime.reasoning_effort()
+        {
+            span.record("effort", effort);
+        }
         let prompt = new_prompt(
             &request,
             if restored { skip } else { 0 },
@@ -694,6 +705,25 @@ impl SessionStore {
         let mut repaired = false;
         let mut context_usage = None;
         let mut reported_usage: Option<Usage> = None;
+        let mut last_occupancy: Option<Usage> =
+            match mapping.last_used_tokens.filter(|&used| used > 0) {
+                Some(used) => {
+                    let mut snapshot = Usage::default().with_context_occupancy(used);
+                    snapshot.context_window = mapping.last_context_window;
+                    Some(snapshot)
+                }
+                None => self
+                    .database
+                    .latest_occupancy(&mapping.owner, &mapping.workspace, &mapping.model)
+                    .await?
+                    .map(|(used, window)| {
+                        mapping.last_used_tokens = Some(used);
+                        mapping.last_context_window = window;
+                        let mut snapshot = Usage::default().with_context_occupancy(used);
+                        snapshot.context_window = window;
+                        snapshot
+                    }),
+            };
         let mut bytes = 0usize;
         let result = async {
             loop {
@@ -724,6 +754,7 @@ impl SessionStore {
                         deadline = attachment.deadline;
                         if idle {
                             request = attachment.request;
+                            let previous_session = runtime.session.clone();
                             let prepared = tokio::select! {
                                 _ = shutdown.changed() => return Err(ApiError::upstream("Proxy is shutting down")),
                                 _ = stop.cancelled() => return Err(ApiError::upstream("Session released")),
@@ -732,7 +763,19 @@ impl SessionStore {
                                 result = runtime.prepare(&config, &mut mapping, &request, attachment.skip, deadline).instrument(span.clone()) => result,
                             };
                             span.record("grok", runtime.session.as_str());
+        if request.reasoning_effort().is_none()
+            && let Some(effort) = runtime.reasoning_effort()
+        {
+            span.record("effort", effort);
+        }
                             let skip = prepared?;
+                            if runtime.session != previous_session
+                                && logical_history(&request.messages).len() <= 1
+                            {
+                                last_occupancy = None;
+                                mapping.last_used_tokens = None;
+                                mapping.last_context_window = None;
+                            }
                             let prompt = new_prompt(&request, skip, &mapping.instructions_hash, runtime.has_tools);
                             mapping.instructions_hash = instruction_hash(&request.messages);
                             self.remember(&mut mapping, &request, None).await?;
@@ -779,6 +822,11 @@ impl SessionStore {
                             call.reply.send(result.text()).map_err(|_| ApiError::upstream("MCP call expired before its host result arrived"))?;
                         }
                         span.record("grok", runtime.session.as_str());
+        if request.reasoning_effort().is_none()
+            && let Some(effort) = runtime.reasoning_effort()
+        {
+            span.record("effort", effort);
+        }
                         if let Some(accepted) = attachment.accepted { let _delivered = accepted.send(()); }
                     }
                     Input::Call(None) => return Err(ApiError::upstream("Internal MCP call channel closed")),
@@ -816,7 +864,23 @@ impl SessionStore {
                         called = true;
                         if let Some(output) = outlet.take() {
                             send(&output, Update::Tools(vec![pending[0].call.clone()]), deadline, &mut shutdown).await?;
-                            let usage = usage::resolve(reported_usage.clone(), context_usage.clone());
+                            let usage = usage::resolve_handoff(
+                                reported_usage.clone(),
+                                context_usage.clone(),
+                                last_occupancy.clone(),
+                            );
+                            if let Some(used) = context_usage
+                                .as_ref()
+                                .and_then(|u| u.context_used_tokens.filter(|&used| used > 0))
+                            {
+                                let window = context_usage.as_ref().and_then(|u| u.context_window);
+                                let mut snapshot = Usage::default().with_context_occupancy(used);
+                                snapshot.context_window = window;
+                                last_occupancy = Some(snapshot);
+                                mapping.last_used_tokens = Some(used);
+                                mapping.last_context_window = window;
+                                self.database.save(&mapping).await?;
+                            }
                             send(&output, Update::Done(usage), deadline, &mut shutdown).await?;
                         }
                         deadline = tokio::time::Instant::now() + config.timeout;
@@ -895,6 +959,14 @@ impl SessionStore {
                             return Err(ApiError::upstream("agent-host ended the turn without reply text"));
                         }
                         let usage = usage::resolve(reported_usage.clone(), context_usage.clone());
+                        if let Some(used) = usage.as_ref().and_then(Usage::context_occupancy) {
+                            let window = usage.as_ref().and_then(|u| u.context_window);
+                            let mut snapshot = Usage::default().with_context_occupancy(used);
+                            snapshot.context_window = window;
+                            last_occupancy = Some(snapshot);
+                            mapping.last_used_tokens = Some(used);
+                            mapping.last_context_window = window;
+                        }
                         runtime.connection.end_turn().await;
                         if let Some(bridge) = &runtime.bridge { bridge.end_turn()?; }
                         self.remember(&mut mapping, &request, Some(&text)).await?;

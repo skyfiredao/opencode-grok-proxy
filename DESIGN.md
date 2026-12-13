@@ -143,7 +143,7 @@ Native built-in tool approvals are denied by default. The startup option `--allo
 
 Before each user turn, the proxy selects `plan` or `default` through `session/set_mode` and requires the requested mode to be advertised in `modes.availableModes`.
 
-Before each user turn, the proxy also selects the largest positive integer capacity advertised in the current model's `modelState` metadata (`totalContextTokens` and `contextWindows`) and submits it through `session/set_model` with `_meta.contextWindow`. In the response, `contextWindow` is the session selection and takes precedence over the catalog default `totalContextTokens`; the default is used only when `contextWindow` is absent. The effective capacity must match the request and `unappliedModelPicks` must be empty.
+Before each user turn, the proxy also selects the largest positive integer capacity advertised in the current model's `modelState` metadata (`totalContextTokens` and `contextWindows`) and submits it through `session/set_model` with `_meta.contextWindow`. When a request sets `reasoning_effort`, the proxy validates it against the current model's advertised `_meta.reasoningEfforts` (returning HTTP 400 when unsupported) and submits `_meta.reasoningEffort` in the same `session/set_model` call; omitting `reasoning_effort` after an earlier override restores the session's initial effort. In the response, `contextWindow` is the session selection and takes precedence over the catalog default `totalContextTokens`; the default is used only when `contextWindow` is absent. The effective capacity and requested `reasoningEffort` must match the request and `unappliedModelPicks` must be empty.
 
 The live tool-result fingerprint hashes the owner, raw tools, tool choice, workspace, model and execution mode. Missing or null tool choice is equivalent to `auto`; other choices remain distinct. Mode changes between completed turns use the same runtime. A changed effective tool catalog updates the MCP publication and reloads the same session to reconnect it; a failed refresh creates a new session from the supplied context. Native approvals are revoked while idle and re-established for the next turn's mode.
 
@@ -190,7 +190,7 @@ The proxy supplies the OpenAI-compatible `usage` interface without OpenCode chan
 
 The proxy does not read upstream session SQLite files.
 
-When a reasoning-only recovery prompt runs within the same user turn, the latest reported occupancy replaces the earlier attempt's counters while preserving `usage_is_incomplete`; missing recovery counters retain the earlier report. Each new user turn owns independent reported and context observations; host-result attachments retain those of their running ACP prompt. Context updates are consumed from live notifications and both handoff ordering drains.
+When a reasoning-only recovery prompt runs within the same user turn, the latest reported occupancy replaces the earlier attempt's counters while preserving `usage_is_incomplete`; missing recovery counters retain the earlier report. Each new user turn owns independent reported and context observations; host-result attachments retain those of their running ACP prompt. Intermediate `tool_calls` handoffs report the latest live `usage_update` occupancy when available, or carry forward the session's last measured context occupancy persisted in `sessions.db` so OpenCode keeps displaying context usage across tool execution, actor respawns, and proxy restarts. Context updates are consumed from live notifications and both handoff ordering drains.
 
 ### Standard response mapping
 
@@ -234,7 +234,7 @@ CI builds the Debug profile when `release` is unchecked, including push and pull
 | `request` / `reply` | Start and end of an HTTP completion; successful replies use INFO |
 | `new` / `load` | Upstream session creation or successful restoration |
 
-Fields: `oc` (OpenCode session ID), `grok` (upstream session ID), `model` and `ms` (elapsed milliseconds). IDs are not truncated. Anonymous requests use `oc="-"`; unknown upstream IDs are omitted. Failed replies use WARN with `code` and an escaped `error` string. No prompt, tool-argument, tool-result or credential fields are logged.
+Fields: `oc` (OpenCode session ID), `grok` (upstream session ID), `model`, `effort` (active reasoning effort when applicable) and `ms` (elapsed milliseconds). IDs are not truncated. Anonymous requests use `oc="-"`; unknown upstream IDs are omitted. Failed replies use WARN with `code` and an escaped `error` string. No prompt, tool-argument, tool-result or credential fields are logged.
 
 Failed model refreshes use `result="auth"` when authentication is required, `"catalog"` when `cursor/list_available_models` returns no recognized models, and `"error"` for other failures. Failures retain the previous catalog.
 
@@ -257,6 +257,7 @@ One immutable format selection is shared by model-catalog and context-capacity p
 | Endpoint and access password | `options.baseURL`, `options.apiKey` | `settings.baseURL`, `settings.apiKey` |
 | Tool/text capabilities | `tool_call`, `modalities` | `capabilities` |
 | Reasoning field | Model `reasoning` and `interleaved.field` | Provider `compatibility.reasoningField` |
+| Reasoning effort variants | Model `variants.<effort>.reasoningEffort` | Model `capabilities.reasoning` (`supported`, `effort`) |
 
 Both formats list discovered models explicitly for selection without `/connect` or manual model entries.
 

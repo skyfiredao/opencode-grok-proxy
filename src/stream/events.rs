@@ -30,6 +30,15 @@ impl Usage {
         self.model_calls.is_some_and(|calls| calls > 1)
     }
 
+    pub fn context_occupancy(&self) -> Option<u64> {
+        self.context_used_tokens
+            .or_else(|| {
+                self.input_tokens
+                    .map(|input| input.saturating_add(self.output_tokens.unwrap_or(0)))
+            })
+            .filter(|&used| used > 0)
+    }
+
     pub fn with_context_occupancy(self, used: u64) -> Self {
         Self {
             input_tokens: Some(used),

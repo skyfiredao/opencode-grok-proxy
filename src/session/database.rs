@@ -29,6 +29,19 @@ pub(super) struct Mapping {
     pub ready: bool,
     pub created_at: i64,
     pub last_used_at: i64,
+    pub last_used_tokens: Option<u64>,
+    pub last_context_window: Option<u64>,
+}
+
+fn to_sql_u64(value: Option<u64>) -> rusqlite::Result<Option<i64>> {
+    value
+        .filter(|&v| v > 0)
+        .map(|v| i64::try_from(v).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose()
+}
+
+fn from_sql_u64(value: Option<i64>) -> Option<u64> {
+    value.and_then(|v| u64::try_from(v).ok()).filter(|&v| v > 0)
 }
 
 #[derive(Clone)]
@@ -67,7 +80,7 @@ impl Database {
             .run(|connection| {
                 let version: u32 =
                     connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-                if version > 1 {
+                if version > 2 {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 connection.execute_batch(
@@ -77,13 +90,35 @@ impl Database {
                     model TEXT NOT NULL, grok_id TEXT NOT NULL,
                     history_hash TEXT NOT NULL, history_len INTEGER NOT NULL,
                     instructions_hash TEXT NOT NULL, ready INTEGER NOT NULL,
-                    created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+                    last_used_tokens INTEGER, last_context_window INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS sessions_owner ON sessions(owner,workspace,model);
                  CREATE INDEX IF NOT EXISTS sessions_age ON sessions(last_used_at);
-                 CREATE INDEX IF NOT EXISTS sessions_history ON sessions(owner,workspace,model,history_len DESC,history_hash,last_used_at DESC);
-                PRAGMA user_version=1;",
-                )
+                 CREATE INDEX IF NOT EXISTS sessions_history ON sessions(owner,workspace,model,history_len DESC,history_hash,last_used_at DESC);",
+                )?;
+                if version < 2 {
+                    let mut cols = HashSet::new();
+                    {
+                        let mut stmt = connection.prepare("PRAGMA table_info(sessions)")?;
+                        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                        for col in rows {
+                            cols.insert(col?);
+                        }
+                    }
+                    if !cols.contains("last_used_tokens") {
+                        connection
+                            .execute("ALTER TABLE sessions ADD COLUMN last_used_tokens INTEGER", [])?;
+                    }
+                    if !cols.contains("last_context_window") {
+                        connection.execute(
+                            "ALTER TABLE sessions ADD COLUMN last_context_window INTEGER",
+                            [],
+                        )?;
+                    }
+                    connection.execute_batch("PRAGMA user_version=2;")?;
+                }
+                Ok(())
             })
             .await?;
         Ok(database)
@@ -118,7 +153,7 @@ impl Database {
         let workspace = workspace.to_owned();
         let model = model.to_owned();
         self.run(move |connection| {
-            let mut query = connection.prepare("SELECT sessions.id,grok_id,history_hash,history_len,instructions_hash,ready,created_at,last_used_at
+            let mut query = connection.prepare("SELECT sessions.id,grok_id,history_hash,history_len,instructions_hash,ready,created_at,last_used_at,last_used_tokens,last_context_window
                 FROM sessions JOIN json_each(?4) history ON history_len=CAST(history.key AS INTEGER)+1 AND history_hash=history.value
                 WHERE owner=?1 AND workspace=?2 AND model=?3 AND last_used_at>=?5
                 AND (ready=0 OR history_len<json_array_length(?4))
@@ -127,6 +162,7 @@ impl Database {
                 id: row.get(0)?, owner: Some(owner.clone()), workspace: workspace.clone(), model: model.clone(),
                 grok_id: row.get(1)?, history_hash: row.get(2)?, history_len: usize::try_from(row.get::<_,i64>(3)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
                 instructions_hash: row.get(4)?, ready: row.get(5)?, created_at: row.get(6)?, last_used_at: row.get(7)?,
+                last_used_tokens: from_sql_u64(row.get(8)?), last_context_window: from_sql_u64(row.get(9)?),
             }))?.collect()
         }).await
     }
@@ -137,12 +173,14 @@ impl Database {
         }
         let mapping = mapping.clone();
         self.run(move |connection| {
-            connection.execute("INSERT INTO sessions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            connection.execute("INSERT INTO sessions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
                 ON CONFLICT(id) DO UPDATE SET grok_id=excluded.grok_id,history_hash=excluded.history_hash,
                 history_len=excluded.history_len,instructions_hash=excluded.instructions_hash,ready=excluded.ready,
-                created_at=excluded.created_at,last_used_at=excluded.last_used_at",
+                created_at=excluded.created_at,last_used_at=excluded.last_used_at,
+                last_used_tokens=excluded.last_used_tokens,last_context_window=excluded.last_context_window",
                 params![mapping.id,mapping.owner,mapping.workspace.to_string_lossy(),mapping.model,mapping.grok_id,
-                    mapping.history_hash,i64::try_from(mapping.history_len).map_err(|_| rusqlite::Error::InvalidQuery)?,mapping.instructions_hash,mapping.ready,mapping.created_at,mapping.last_used_at])?;
+                    mapping.history_hash,i64::try_from(mapping.history_len).map_err(|_| rusqlite::Error::InvalidQuery)?,mapping.instructions_hash,mapping.ready,mapping.created_at,mapping.last_used_at,
+                    to_sql_u64(mapping.last_used_tokens)?,to_sql_u64(mapping.last_context_window)?])?;
             Ok(())
         }).await
     }
@@ -151,7 +189,7 @@ impl Database {
         let mapping = mapping.clone();
         self.run(move |connection| {
             connection.query_row(
-                "SELECT grok_id,history_hash,history_len,instructions_hash,ready,created_at,last_used_at
+                "SELECT grok_id,history_hash,history_len,instructions_hash,ready,created_at,last_used_at,last_used_tokens,last_context_window
                  FROM sessions WHERE id=?1 AND owner=?2 AND workspace=?3 AND model=?4 AND last_used_at>=?5",
                 params![mapping.id,mapping.owner,mapping.workspace.to_string_lossy(),mapping.model,now()-RETENTION],
                 |row| {
@@ -163,10 +201,44 @@ impl Database {
                     current.ready = row.get(4)?;
                     current.created_at = row.get(5)?;
                     current.last_used_at = row.get(6)?;
+                    current.last_used_tokens = from_sql_u64(row.get(7)?);
+                    current.last_context_window = from_sql_u64(row.get(8)?);
                     Ok(current)
                 },
             ).optional()
         }).await
+    }
+
+    pub async fn latest_occupancy(
+        &self,
+        owner: &Option<String>,
+        workspace: &std::path::Path,
+        model: &str,
+    ) -> Result<Option<(u64, Option<u64>)>, ApiError> {
+        let Some(owner) = owner.clone() else {
+            return Ok(None);
+        };
+        let workspace = workspace.to_owned();
+        let model = model.to_owned();
+        self.run(move |connection| {
+            connection
+                .query_row(
+                    "SELECT last_used_tokens, last_context_window
+                     FROM sessions
+                     WHERE owner=?1 AND workspace=?2 AND model=?3 AND last_used_at>=?4
+                       AND last_used_tokens IS NOT NULL AND last_used_tokens > 0
+                     ORDER BY last_used_at DESC LIMIT 1",
+                    params![owner, workspace.to_string_lossy(), model, now() - RETENTION],
+                    |row| {
+                        let used = from_sql_u64(row.get(0)?);
+                        let window = from_sql_u64(row.get(1)?);
+                        Ok(used.map(|u| (u, window)))
+                    },
+                )
+                .optional()
+                .map(Option::flatten)
+        })
+        .await
     }
 
     pub async fn cleanup(&self, active: HashSet<String>) -> Result<Vec<String>, ApiError> {
@@ -194,5 +266,113 @@ impl Database {
             Ok(deleted)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Database, Mapping, now};
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+
+    fn temp_db(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("grok-proxy-db-test-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("sessions.db")
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_database_and_persists_occupancy_across_reopen() {
+        let path = temp_db("migrate");
+        {
+            let conn = Connection::open(&path).expect("open v1 db");
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL,
+                    model TEXT NOT NULL, grok_id TEXT NOT NULL,
+                    history_hash TEXT NOT NULL, history_len INTEGER NOT NULL,
+                    instructions_hash TEXT NOT NULL, ready INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL
+                );
+                INSERT INTO sessions VALUES(
+                    'm1','ses-1','/ws','gemini-4-neon','g1','h1',2,'i1',1,100,9999999999
+                );
+                PRAGMA user_version=1;",
+            )
+            .expect("seed v1");
+        }
+
+        let db = Database::open(path.clone())
+            .await
+            .expect("open migrated db");
+        let existing = db
+            .latest_occupancy(
+                &Some("ses-1".into()),
+                PathBuf::from("/ws").as_path(),
+                "gemini-4-neon",
+            )
+            .await
+            .expect("query migrated");
+        assert_eq!(existing, None);
+
+        let mut mapping = Mapping {
+            id: "m1".into(),
+            owner: Some("ses-1".into()),
+            workspace: PathBuf::from("/ws"),
+            model: "gemini-4-neon".into(),
+            grok_id: "g1".into(),
+            history_hash: "h1".into(),
+            history_len: 2,
+            instructions_hash: "i1".into(),
+            ready: true,
+            created_at: now(),
+            last_used_at: now(),
+            last_used_tokens: Some(42_205),
+            last_context_window: Some(1_000_000),
+        };
+        db.save(&mapping).await.expect("save occupancy");
+
+        let reopened = Database::open(path.clone()).await.expect("reopen db");
+        let refreshed = reopened
+            .refresh(&mapping)
+            .await
+            .expect("refresh")
+            .expect("row present");
+        assert_eq!(refreshed.last_used_tokens, Some(42_205));
+        assert_eq!(refreshed.last_context_window, Some(1_000_000));
+
+        let latest = reopened
+            .latest_occupancy(
+                &Some("ses-1".into()),
+                PathBuf::from("/ws").as_path(),
+                "gemini-4-neon",
+            )
+            .await
+            .expect("latest occupancy");
+        assert_eq!(latest, Some((42_205, Some(1_000_000))));
+
+        assert_eq!(
+            reopened
+                .latest_occupancy(
+                    &Some("ses-other".into()),
+                    PathBuf::from("/ws").as_path(),
+                    "gemini-4-neon",
+                )
+                .await
+                .expect("other session"),
+            None
+        );
+        assert_eq!(
+            reopened
+                .latest_occupancy(&None, PathBuf::from("/ws").as_path(), "gemini-4-neon")
+                .await
+                .expect("anonymous"),
+            None
+        );
+
+        mapping.last_used_tokens = None;
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }
